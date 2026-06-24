@@ -1,0 +1,6 @@
+# Python dependencies
+yt-dlp
+
+# System dependency (not installable via pip):
+# ffmpeg — install with: winget install ffmpeg
+#           or download from https://ffmpeg.org/download.html
