@@ -1,6 +1,7 @@
 # Python dependencies
 yt-dlp
+PyQt5
 
 # System dependency (not installable via pip):
-# ffmpeg — install with: winget install ffmpeg
-#           or download from https://ffmpeg.org/download.html
+# Windows: ffmpeg — install with: winget install ffmpeg
+# macOS:   ffmpeg — install with: brew install ffmpeg

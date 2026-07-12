@@ -347,7 +347,13 @@ class YTDownloader(tk.Tk):
             "--newline",
             "--no-warnings",
             "--merge-output-format", "mp4",
-            "--concurrent-fragments", "4",
+            "--concurrent-fragments", "8",
+            "--socket-timeout", "30",
+            "--extractor-args", "youtube:player_client=web,client=web",
+            "--add-headers", "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "--geo-bypass",
+            "--no-check-certificate",
+            "--prefer-free-formats",
         ]
         if FFMPEG_PATH:
             cmd += ["--ffmpeg-location", os.path.dirname(FFMPEG_PATH)]
@@ -358,7 +364,7 @@ class YTDownloader(tk.Tk):
         try:
             self.process = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1
+                text=True, bufsize=1, encoding='utf-8', errors='replace'
             )
             self._reset_watchdog()
             for line in self.process.stdout:
