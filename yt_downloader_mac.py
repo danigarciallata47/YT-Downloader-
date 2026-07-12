@@ -1,531 +1,528 @@
 #!/usr/bin/env python3
 """
-YouTube Downloader para macOS con PyQt5
-Requisitos: yt-dlp, ffmpeg, PyQt5
+YouTube Downloader — macOS Desktop App
+Requires: yt-dlp, PyQt5, ffmpeg, deno
 """
 
 import sys
 import os
-import subprocess
 import shutil
-import re
 import threading
+import yt_dlp
+
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QRadioButton, QButtonGroup,
-    QProgressBar, QTextEdit, QFileDialog, QMessageBox, QFrame
+    QProgressBar, QTextEdit, QFileDialog, QMessageBox, QFrame,
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QObject, QThread, QSize
-from PyQt5.QtGui import QFont, QColor, QPixmap, QIcon
-from pathlib import Path
+from PyQt5.QtCore import pyqtSignal, QObject, QThread
+from PyQt5.QtGui import QFont
 
 
-# ── Configuración ─────────────────────────────────────────────────────────
-WINDOW_WIDTH = 650
-WINDOW_HEIGHT = 850
+# ── PATH setup ────────────────────────────────────────────────────────────────
+# Cuando la app corre como .app bundle, el PATH del sistema no incluye Homebrew.
+# Añadimos el directorio bin/ del bundle (ffmpeg + deno) y los paths de Homebrew.
 
-BG_COLOR = "#1a1a1a"
-ACCENT_COLOR = "#ff0000"
-TEXT_COLOR = "#ffffff"
-MUTED_COLOR = "#888888"
-SUCCESS_COLOR = "#22c55e"
-ERROR_COLOR = "#ef4444"
+def _setup_path():
+    paths = []
+    if hasattr(sys, "_MEIPASS"):
+        paths.append(os.path.join(sys._MEIPASS, "bin"))
+    paths += ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+    current = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join(paths + [current])
 
-
-class DownloadSignals(QObject):
-    """Señales para la descarga"""
-    progress = pyqtSignal(float)
-    status = pyqtSignal(str)
-    log_line = pyqtSignal(str)
-    finished = pyqtSignal(bool)  # True = éxito, False = error
+_setup_path()
 
 
-class DownloadWorker(QThread):
-    """Thread para descargar sin bloquear UI"""
-    signals = DownloadSignals()
-    
-    def __init__(self, url, format_choice, save_dir, ffmpeg_path):
-        super().__init__()
-        self.url = url
-        self.format_choice = format_choice
-        self.save_dir = save_dir
-        self.ffmpeg_path = ffmpeg_path
-        self.process = None
-    
-    def run(self):
-        """Ejecuta la descarga"""
-        try:
-            self.signals.status.emit("Iniciando descarga...")
-            
-            fmt = self.format_choice
-            out_template = os.path.join(self.save_dir, "%(title)s.%(ext)s")
-            
-            # Comando con opciones anti-bloqueo YouTube
-            cmd = [
-                sys.executable, "-m", "yt_dlp",
-                "--format", fmt,
-                "--output", out_template,
-                "--no-playlist-reverse",
-                "--newline",
-                "--no-warnings",
-                "--merge-output-format", "mp4",
-                "--concurrent-fragments", "8",
-                "--socket-timeout", "30",
-                "--extractor-args", "youtube:player_client=android_vr,ios",
-                "--retries", "3",
-            ]
-            
-            if self.ffmpeg_path:
-                cmd += ["--ffmpeg-location", os.path.dirname(self.ffmpeg_path)]
-            
-            if fmt == "bestaudio":
-                cmd += ["--extract-audio", "--audio-format", "mp3", "--audio-quality", "0"]
-            
-            cmd.append(self.url)
-            
-            self.process = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, encoding='utf-8', errors='replace'
-            )
-            
-            for line in self.process.stdout:
-                line = line.rstrip()
-                if line:
-                    self.signals.log_line.emit(line)
-                    self._parse_progress(line)
-            
-            self.process.wait()
-            
-            if self.process.returncode == 0:
-                self.signals.status.emit("✓ Descarga completada")
-                self.signals.progress.emit(100)
-                self.signals.finished.emit(True)
-            else:
-                self.signals.status.emit("✗ Error en descarga (revisa detalles)")
-                self.signals.finished.emit(False)
-        
-        except Exception as e:
-            self.signals.status.emit(f"Error: {str(e)}")
-            self.signals.finished.emit(False)
-    
-    def _parse_progress(self, line):
-        """Extrae progreso de yt-dlp"""
-        m = re.search(r'\[download\]\s+([\d.]+)%', line)
-        if m:
-            pct = float(m.group(1))
-            self.signals.progress.emit(pct)
-            
-            if "ETA" in line:
-                eta_match = re.search(r'ETA\s+(\S+)', line)
-                if eta_match:
-                    self.signals.status.emit(f"Descargando... ETA {eta_match.group(1)}")
-        
-        if "[Merger]" in line or "[ffmpeg]" in line:
-            self.signals.status.emit("Combinando audio y video...")
-            self.signals.progress.emit(99)
-        
-        if "Destination:" in line:
-            match = re.search(r'Destination:\s+(.+)', line)
-            if match:
-                filename = os.path.basename(match.group(1))
-                self.signals.status.emit(f"Guardando: {filename}")
-    
-    def stop(self):
-        """Detiene la descarga"""
-        if self.process:
-            self.process.terminate()
+# ── Constants ─────────────────────────────────────────────────────────────────
+
+WINDOW_WIDTH  = 660
+WINDOW_HEIGHT = 740
+
+BG      = "#1a1a1a"
+SURFACE = "#2a2a2a"
+BORDER  = "#3a3a3a"
+ACCENT  = "#ff0000"
+ACCENT2 = "#cc0000"
+TEXT    = "#ffffff"
+MUTED   = "#888888"
+SUCCESS = "#22c55e"
+ERROR   = "#ef4444"
 
 
-def find_ffmpeg():
-    """Busca ffmpeg en el sistema"""
-    path = shutil.which("ffmpeg")
-    if path:
-        return path
-    
-    for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]:
+def _find_tool(name: str, extra_paths: list[str] = []) -> str | None:
+    if hasattr(sys, "_MEIPASS"):
+        bundled = os.path.join(sys._MEIPASS, "bin", name)
+        if os.path.isfile(bundled):
+            return bundled
+    found = shutil.which(name)
+    if found:
+        return found
+    for p in extra_paths:
         if os.path.isfile(p):
             return p
     return None
 
 
-def check_yt_dlp():
-    """Verifica si yt-dlp está instalado"""
-    try:
-        subprocess.run([sys.executable, "-m", "yt_dlp", "--version"],
-                      capture_output=True, check=True)
-        return True
-    except:
-        return False
+FFMPEG_PATH = _find_tool("ffmpeg", ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"])
 
 
-class YouTubeDownloaderMac(QMainWindow):
+# ── Signals & Worker ──────────────────────────────────────────────────────────
+
+class _Signals(QObject):
+    progress = pyqtSignal(float)
+    status   = pyqtSignal(str)
+    log_line = pyqtSignal(str)
+    finished = pyqtSignal(bool)
+
+
+class DownloadWorker(QThread):
+    def __init__(self, url: str, fmt: str, save_dir: str):
+        super().__init__()
+        self.url      = url
+        self.fmt      = fmt
+        self.save_dir = save_dir
+        self.signals  = _Signals()
+        self._cancel  = threading.Event()
+
+    def stop(self):
+        self._cancel.set()
+
+    def run(self):
+        cancel  = self._cancel
+        signals = self.signals
+
+        def progress_hook(d):
+            if cancel.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Cancelado por el usuario")
+            status = d.get("status")
+            if status == "downloading":
+                total      = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
+                downloaded = d.get("downloaded_bytes", 0)
+                if total:
+                    signals.progress.emit(downloaded / total * 100)
+                eta = d.get("eta")
+                if eta is not None:
+                    signals.status.emit(f"Descargando…  ETA {eta}s")
+            elif status == "finished":
+                fname = d.get("filename", "")
+                if fname:
+                    signals.status.emit(f"Procesando: {os.path.basename(fname)}")
+
+        class Logger:
+            def debug(self, msg):
+                if not msg.startswith("[debug]"):
+                    signals.log_line.emit(msg)
+            def warning(self, msg):
+                signals.log_line.emit(f"[warn] {msg}")
+            def error(self, msg):
+                signals.log_line.emit(f"[error] {msg}")
+
+        ydl_opts = {
+            "format":                        self.fmt,
+            "outtmpl":                       os.path.join(self.save_dir, "%(title)s.%(ext)s"),
+            "merge_output_format":           "mp4",
+            "concurrent_fragment_downloads": 8,
+            "socket_timeout":                30,
+            "no_warnings":                   False,
+            "noprogress":                    False,
+            "progress_hooks":                [progress_hook],
+            "logger":                        Logger(),
+            "geo_bypass":                    True,
+            "nocheckcertificate":            True,
+            "retries":                       3,
+            "no_playlist_reverse":           True,
+            # android: cliente más robusto sin requerir PO tokens ni cookies
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android"],
+                }
+            },
+        }
+
+        if FFMPEG_PATH:
+            ydl_opts["ffmpeg_location"] = os.path.dirname(FFMPEG_PATH)
+
+        if self.fmt == "bestaudio":
+            ydl_opts["postprocessors"] = [{
+                "key":              "FFmpegExtractAudio",
+                "preferredcodec":   "mp3",
+                "preferredquality": "0",
+            }]
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([self.url])
+
+            if not cancel.is_set():
+                signals.progress.emit(100)
+                signals.status.emit("✓ Descarga completada")
+                signals.finished.emit(True)
+
+        except yt_dlp.utils.DownloadCancelled:
+            pass
+
+        except Exception as exc:
+            if not cancel.is_set():
+                signals.status.emit(f"Error: {exc}")
+                signals.log_line.emit(str(exc))
+                signals.finished.emit(False)
+
+
+# ── Main Window ───────────────────────────────────────────────────────────────
+
+class YouTubeDownloader(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("YouTube Downloader")
-        self.setGeometry(100, 100, WINDOW_WIDTH, WINDOW_HEIGHT)
-        
-        # Colores
+        self.setFixedSize(WINDOW_WIDTH, WINDOW_HEIGHT)
+
         self.setStyleSheet(f"""
-            QMainWindow {{ background-color: {BG_COLOR}; }}
-            QLabel {{ color: {TEXT_COLOR}; }}
-            QPushButton {{ color: {TEXT_COLOR}; }}
-            QLineEdit {{ background-color: #2a2a2a; color: {TEXT_COLOR}; border: 1px solid #3a3a3a; padding: 8px; }}
-            QTextEdit {{ background-color: #2a2a2a; color: {MUTED_COLOR}; border: 1px solid #3a3a3a; }}
-            QProgressBar {{ background-color: #2a2a2a; border: 1px solid #3a3a3a; }}
-        """)
-        
-        self.ffmpeg_path = find_ffmpeg()
-        self.save_dir = os.path.expanduser("~/Downloads")
-        self.download_thread = None
-        self.is_downloading = False
-        
-        self._build_ui()
-        self._check_dependencies()
-        
-        # Centrar ventana
-        screen = QApplication.primaryScreen()
-        screen_geometry = screen.geometry()
-        x = (screen_geometry.width() - WINDOW_WIDTH) // 2
-        y = (screen_geometry.height() - WINDOW_HEIGHT) // 2
-        self.move(x, y)
-    
-    def _build_ui(self):
-        """Construye la interfaz"""
-        central = QWidget()
-        self.setCentralWidget(central)
-        
-        main_layout = QVBoxLayout()
-        main_layout.setSpacing(15)
-        main_layout.setContentsMargins(25, 25, 25, 25)
-        
-        # HEADER
-        title_font = QFont("Helvetica", 24, QFont.Bold)
-        title = QLabel("▶ YouTube Downloader")
-        title.setFont(title_font)
-        title.setStyleSheet(f"color: {ACCENT_COLOR};")
-        main_layout.addWidget(title)
-        
-        subtitle = QLabel("Descarga videos en máxima calidad")
-        subtitle.setFont(QFont("Helvetica", 11))
-        subtitle.setStyleSheet(f"color: {MUTED_COLOR};")
-        main_layout.addWidget(subtitle)
-        
-        # Separador
-        sep = QFrame()
-        sep.setFrameShape(QFrame.HLine)
-        sep.setLineWidth(1)
-        sep.setStyleSheet(f"background-color: #3a3a3a;")
-        main_layout.addWidget(sep)
-        
-        # URL
-        url_label = QLabel("URL del video o lista")
-        url_label.setFont(QFont("Helvetica", 11))
-        url_label.setStyleSheet(f"color: {MUTED_COLOR};")
-        main_layout.addWidget(url_label)
-        
-        self.url_input = QLineEdit()
-        self.url_input.setFont(QFont("Helvetica", 12))
-        self.url_input.setPlaceholderText("Pega aquí la URL...")
-        main_layout.addWidget(self.url_input)
-        
-        # Botón pegar
-        paste_btn = QPushButton("📋 Pegar desde portapapeles")
-        paste_btn.setFont(QFont("Helvetica", 10))
-        paste_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: transparent;
-                color: {MUTED_COLOR};
-                border: none;
-                padding: 5px;
+            QMainWindow   {{ background-color: {BG}; }}
+            QWidget       {{ background-color: {BG}; color: {TEXT}; }}
+            QLabel        {{ color: {TEXT}; }}
+            QLineEdit     {{
+                background-color: {SURFACE};
+                color: {TEXT};
+                border: 1px solid {BORDER};
+                border-radius: 5px;
+                padding: 10px 12px;
+                font-size: 13px;
             }}
-            QPushButton:hover {{ color: {TEXT_COLOR}; }}
-        """)
-        paste_btn.clicked.connect(self._paste_url)
-        main_layout.addWidget(paste_btn)
-        
-        # Separador
-        sep = QFrame()
-        sep.setFrameShape(QFrame.HLine)
-        sep.setLineWidth(1)
-        sep.setStyleSheet(f"background-color: #3a3a3a;")
-        main_layout.addWidget(sep)
-        
-        # CALIDAD
-        quality_label = QLabel("Calidad de video")
-        quality_label.setFont(QFont("Helvetica", 11))
-        quality_label.setStyleSheet(f"color: {MUTED_COLOR};")
-        main_layout.addWidget(quality_label)
-        
-        self.quality_group = QButtonGroup()
-        qualities = [
-            ("Máxima disponible (recomendado)", "bestvideo+bestaudio/best"),
-            ("Hasta 4K (2160p)", "bestvideo[height<=2160]+bestaudio/best"),
-            ("Hasta 1080p", "bestvideo[height<=1080]+bestaudio/best"),
-            ("Hasta 720p", "bestvideo[height<=720]+bestaudio/best"),
-            ("Solo audio (MP3)", "bestaudio"),
-        ]
-        
-        for i, (label, value) in enumerate(qualities):
-            radio = QRadioButton(label)
-            radio.setFont(QFont("Helvetica", 11))
-            radio.setStyleSheet(f"color: {TEXT_COLOR};")
-            if i == 0:
-                radio.setChecked(True)
-            self.quality_group.addButton(radio, i)
-            self.quality_group.setProperty(f"value_{i}", value)
-            radio.quality_value = value
-            main_layout.addWidget(radio)
-        
-        # Separador
-        sep = QFrame()
-        sep.setFrameShape(QFrame.HLine)
-        sep.setLineWidth(1)
-        sep.setStyleSheet(f"background-color: #3a3a3a;")
-        main_layout.addWidget(sep)
-        
-        # CARPETA DESTINO
-        dest_label = QLabel("Guardar en")
-        dest_label.setFont(QFont("Helvetica", 11))
-        dest_label.setStyleSheet(f"color: {MUTED_COLOR};")
-        main_layout.addWidget(dest_label)
-        
-        dest_layout = QHBoxLayout()
-        self.dir_label = QLabel(self.save_dir)
-        self.dir_label.setFont(QFont("Helvetica", 10))
-        self.dir_label.setStyleSheet(f"background-color: #2a2a2a; padding: 8px; border-radius: 4px;")
-        dest_layout.addWidget(self.dir_label)
-        
-        choose_btn = QPushButton("📁 Elegir")
-        choose_btn.setFont(QFont("Helvetica", 10))
-        choose_btn.setMaximumWidth(100)
-        choose_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: #3a3a3a;
-                color: {TEXT_COLOR};
+            QLineEdit:focus {{ border-color: {ACCENT}; }}
+            QTextEdit     {{
+                background-color: {SURFACE};
+                color: {MUTED};
+                border: 1px solid {BORDER};
+                border-radius: 5px;
+                font-family: Menlo;
+                font-size: 10px;
+                padding: 6px;
+            }}
+            QProgressBar  {{
+                background-color: {SURFACE};
                 border: none;
-                padding: 8px;
                 border-radius: 4px;
             }}
+            QProgressBar::chunk {{ background-color: {ACCENT}; border-radius: 4px; }}
+            QRadioButton  {{ color: {TEXT}; spacing: 8px; font-size: 12px; }}
+            QRadioButton::indicator          {{ width: 16px; height: 16px; border-radius: 8px;
+                                               border: 2px solid {BORDER}; background: {SURFACE}; }}
+            QRadioButton::indicator:checked  {{ background-color: {ACCENT}; border-color: {ACCENT}; }}
+            QRadioButton::indicator:hover    {{ border-color: {ACCENT}; }}
+        """)
+
+        self.save_dir        = os.path.expanduser("~/Downloads")
+        self.download_thread = None
+        self.is_downloading  = False
+
+        self._build_ui()
+        self._check_deps()
+        self._center()
+
+    def _center(self):
+        geo = QApplication.primaryScreen().geometry()
+        self.move((geo.width() - WINDOW_WIDTH) // 2,
+                  (geo.height() - WINDOW_HEIGHT) // 2)
+
+    def _check_deps(self):
+        missing = []
+        try:
+            import yt_dlp as _  # noqa: F401
+        except ImportError:
+            missing.append("yt-dlp  →  pip install yt-dlp")
+        if not FFMPEG_PATH:
+            missing.append("ffmpeg  →  brew install ffmpeg")
+        if missing:
+            QMessageBox.critical(
+                self, "Dependencias faltantes",
+                "Faltan dependencias:\n\n" + "\n".join(missing) +
+                "\n\nInstálalas y reinicia la app.",
+            )
+            self.dl_btn.setEnabled(False)
+
+    # ── UI ────────────────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        lay = QVBoxLayout(root)
+        lay.setSpacing(0)
+        lay.setContentsMargins(28, 28, 28, 20)
+
+        # Header
+        title = QLabel("▶  YouTube Downloader")
+        title.setFont(QFont("Helvetica Neue", 24, QFont.Bold))
+        title.setStyleSheet(f"color: {ACCENT};")
+        lay.addWidget(title)
+
+        sub = QLabel("Descarga videos en máxima calidad, sin límite de duración.")
+        sub.setFont(QFont("Helvetica Neue", 11))
+        sub.setStyleSheet(f"color: {MUTED};")
+        lay.addWidget(sub)
+        lay.addSpacing(16)
+
+        # URL
+        self._sep(lay)
+        self._label("URL del video o lista de reproducción", lay)
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("https://youtube.com/watch?v=...")
+        lay.addWidget(self.url_input)
+        lay.addSpacing(4)
+        lay.addWidget(self._ghost("Pegar desde portapapeles", self._paste_url))
+        lay.addSpacing(4)
+
+        # Calidad
+        self._sep(lay)
+        self._label("Calidad de video", lay)
+        self.quality_group = QButtonGroup(self)
+        qualities = [
+            ("Máxima disponible (recomendado)", "bestvideo+bestaudio/best"),
+            ("Hasta 4K  (2160p)",               "bestvideo[height<=2160]+bestaudio/best"),
+            ("Hasta 1080p",                     "bestvideo[height<=1080]+bestaudio/best"),
+            ("Hasta 720p",                      "bestvideo[height<=720]+bestaudio/best"),
+            ("Solo audio  (MP3)",               "bestaudio"),
+        ]
+        for i, (label, value) in enumerate(qualities):
+            rb = QRadioButton(label)
+            rb.setFont(QFont("Helvetica Neue", 11))
+            rb.quality_value = value
+            if i == 0:
+                rb.setChecked(True)
+            self.quality_group.addButton(rb, i)
+            lay.addWidget(rb)
+            lay.addSpacing(2)
+
+        # Destino
+        self._sep(lay)
+        self._label("Carpeta de destino", lay)
+        dest_row = QHBoxLayout()
+        self.dir_label = QLabel(self.save_dir)
+        self.dir_label.setFont(QFont("Helvetica Neue", 10))
+        self.dir_label.setStyleSheet(
+            f"background-color: {SURFACE}; padding: 10px 12px; border-radius: 5px;")
+        dest_row.addWidget(self.dir_label)
+        choose_btn = QPushButton("Elegir…")
+        choose_btn.setFont(QFont("Helvetica Neue", 10))
+        choose_btn.setFixedWidth(90)
+        choose_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {BORDER};
+                color: {TEXT};
+                border: none;
+                border-radius: 5px;
+                padding: 10px;
+            }}
             QPushButton:hover {{ background-color: #4a4a4a; }}
+            QPushButton:pressed {{ background-color: {ACCENT2}; }}
         """)
         choose_btn.clicked.connect(self._choose_dir)
-        dest_layout.addWidget(choose_btn)
-        main_layout.addLayout(dest_layout)
-        
-        # BOTÓN DESCARGAR
-        self.download_btn = QPushButton("⬇ Descargar")
-        self.download_btn.setFont(QFont("Helvetica", 14, QFont.Bold))
-        self.download_btn.setMinimumHeight(50)
-        self.download_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {ACCENT_COLOR};
-                color: white;
-                border: none;
-                border-radius: 6px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{ background-color: #cc0000; }}
-            QPushButton:pressed {{ background-color: #bb0000; }}
-        """)
-        self.download_btn.clicked.connect(self._toggle_download)
-        main_layout.addWidget(self.download_btn)
-        
-        # PROGRESO
-        progress_header = QHBoxLayout()
-        prog_label = QLabel("Progreso")
-        prog_label.setFont(QFont("Helvetica", 10))
-        prog_label.setStyleSheet(f"color: {MUTED_COLOR};")
-        progress_header.addWidget(prog_label)
-        
-        self.percent_label = QLabel("0%")
-        self.percent_label.setFont(QFont("Helvetica", 10))
-        self.percent_label.setStyleSheet(f"color: {TEXT_COLOR};")
-        progress_header.addStretch()
-        progress_header.addWidget(self.percent_label)
-        main_layout.addLayout(progress_header)
-        
+        dest_row.addWidget(choose_btn)
+        lay.addLayout(dest_row)
+
+        # Botón descargar
+        self._sep(lay)
+        self.dl_btn = QPushButton("⬇  Descargar")
+        self.dl_btn.setFont(QFont("Helvetica Neue", 14, QFont.Bold))
+        self.dl_btn.setMinimumHeight(52)
+        self._style_dl_btn(active=True)
+        self.dl_btn.clicked.connect(self._toggle_download)
+        lay.addWidget(self.dl_btn)
+        lay.addSpacing(14)
+
+        # Progreso
+        pct_row = QHBoxLayout()
+        pct_lbl = QLabel("Progreso")
+        pct_lbl.setFont(QFont("Helvetica Neue", 10))
+        pct_lbl.setStyleSheet(f"color: {MUTED};")
+        pct_row.addWidget(pct_lbl)
+        pct_row.addStretch()
+        self.pct_label = QLabel("—")
+        self.pct_label.setFont(QFont("Helvetica Neue", 10))
+        pct_row.addWidget(self.pct_label)
+        lay.addLayout(pct_row)
+        lay.addSpacing(4)
+
         self.progress_bar = QProgressBar()
-        self.progress_bar.setMinimumHeight(8)
-        self.progress_bar.setStyleSheet(f"""
-            QProgressBar {{
-                border: none;
-                background-color: #2a2a2a;
-            }}
-            QProgressBar::chunk {{
-                background-color: {ACCENT_COLOR};
-            }}
-        """)
-        main_layout.addWidget(self.progress_bar)
-        
-        # ESTADO
-        self.status_label = QLabel("Listo")
-        self.status_label.setFont(QFont("Helvetica", 10))
-        self.status_label.setStyleSheet(f"color: {MUTED_COLOR};")
-        self.status_label.setWordWrap(True)
-        main_layout.addWidget(self.status_label)
-        
-        # LOG
-        log_btn = QPushButton("▸ Ver detalles")
-        log_btn.setFont(QFont("Helvetica", 10))
-        log_btn.setStyleSheet(f"""
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        lay.addWidget(self.progress_bar)
+        lay.addSpacing(8)
+
+        self.status_lbl = QLabel("Listo para descargar")
+        self.status_lbl.setFont(QFont("Helvetica Neue", 10))
+        self.status_lbl.setStyleSheet(f"color: {MUTED};")
+        self.status_lbl.setWordWrap(True)
+        lay.addWidget(self.status_lbl)
+        lay.addSpacing(4)
+
+        self.log_toggle_btn = self._ghost("▸ Mostrar detalles", self._toggle_log)
+        lay.addWidget(self.log_toggle_btn)
+
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setMinimumHeight(100)
+        self.log_text.hide()
+        lay.addWidget(self.log_text)
+
+        self._log_visible = False
+        lay.addStretch()
+
+    # ── UI helpers ────────────────────────────────────────────────────────────
+
+    def _sep(self, lay):
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background-color: {BORDER};")
+        lay.addWidget(line)
+        lay.addSpacing(12)
+
+    def _label(self, text, lay):
+        lbl = QLabel(text)
+        lbl.setFont(QFont("Helvetica Neue", 11))
+        lbl.setStyleSheet(f"color: {MUTED};")
+        lay.addWidget(lbl)
+        lay.addSpacing(4)
+
+    def _ghost(self, text, slot):
+        btn = QPushButton(text)
+        btn.setFont(QFont("Helvetica Neue", 10))
+        btn.setStyleSheet(f"""
             QPushButton {{
                 background-color: transparent;
-                color: {MUTED_COLOR};
+                color: {MUTED};
                 border: none;
-                padding: 5px;
+                padding: 3px 0;
                 text-align: left;
             }}
-            QPushButton:hover {{ color: {TEXT_COLOR}; }}
+            QPushButton:hover {{ color: {TEXT}; }}
         """)
-        log_btn.clicked.connect(self._toggle_log)
-        self.log_btn = log_btn
-        main_layout.addWidget(log_btn)
-        
-        self.log_text = QTextEdit()
-        self.log_text.setFont(QFont("Monaco", 9))
-        self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(120)
-        self.log_text.hide()
-        main_layout.addWidget(self.log_text)
-        
-        main_layout.addStretch()
-        
-        central.setLayout(main_layout)
-        self.log_visible = False
-    
-    def _check_dependencies(self):
-        """Verifica dependencias"""
-        if not check_yt_dlp():
-            QMessageBox.critical(self, "Error",
-                "yt-dlp no está instalado.\n\nEjecuta: pip3 install yt-dlp")
-            self.download_btn.setEnabled(False)
-        if not self.ffmpeg_path:
-            QMessageBox.warning(self, "Aviso",
-                "ffmpeg no está instalado.\n\nEjecuta: brew install ffmpeg")
-    
+        btn.clicked.connect(slot)
+        return btn
+
+    def _style_dl_btn(self, active: bool):
+        if active:
+            self.dl_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {ACCENT};
+                    color: white;
+                    border: none;
+                    border-radius: 6px;
+                }}
+                QPushButton:hover   {{ background-color: {ACCENT2}; }}
+                QPushButton:pressed {{ background-color: #bb0000; }}
+                QPushButton:disabled {{ background-color: {BORDER}; color: {MUTED}; }}
+            """)
+        else:
+            self.dl_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {BORDER};
+                    color: {TEXT};
+                    border: none;
+                    border-radius: 6px;
+                }}
+                QPushButton:hover {{ background-color: #4a4a4a; }}
+            """)
+
+    # ── Actions ───────────────────────────────────────────────────────────────
+
     def _paste_url(self):
-        """Pega URL desde portapapeles"""
-        clipboard = QApplication.clipboard()
-        self.url_input.setText(clipboard.text().strip())
-    
+        self.url_input.setText(QApplication.clipboard().text().strip())
+
     def _choose_dir(self):
-        """Elige carpeta destino"""
         d = QFileDialog.getExistingDirectory(self, "Elegir carpeta", self.save_dir)
         if d:
             self.save_dir = d
             self.dir_label.setText(d)
-    
+
     def _toggle_log(self):
-        """Muestra/oculta log"""
-        self.log_visible = not self.log_visible
-        if self.log_visible:
+        self._log_visible = not self._log_visible
+        if self._log_visible:
             self.log_text.show()
-            self.log_btn.setText("▾ Ocultar detalles")
+            self.log_toggle_btn.setText("▾ Ocultar detalles")
         else:
             self.log_text.hide()
-            self.log_btn.setText("▸ Ver detalles")
-    
+            self.log_toggle_btn.setText("▸ Mostrar detalles")
+
     def _toggle_download(self):
-        """Inicia/cancela descarga"""
         if self.is_downloading:
             self._cancel()
         else:
             self._start()
-    
+
     def _start(self):
-        """Inicia descarga"""
         url = self.url_input.text().strip()
         if not url:
-            QMessageBox.warning(self, "URL vacía", "Pega una URL primero")
+            QMessageBox.warning(self, "URL vacía", "Pega la URL del video primero.")
             return
-        
-        # Obtener calidad seleccionada
-        selected_btn = self.quality_group.checkedButton()
-        fmt = selected_btn.quality_value
-        
+
+        fmt = self.quality_group.checkedButton().quality_value
+
         self.is_downloading = True
-        self.download_btn.setText("✕ Cancelar")
-        self.download_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: #3a3a3a;
-                color: {TEXT_COLOR};
-                border: none;
-                border-radius: 6px;
-            }}
-        """)
+        self.dl_btn.setText("✕  Cancelar")
+        self._style_dl_btn(active=False)
         self.progress_bar.setValue(0)
-        self.percent_label.setText("0%")
-        self.status_label.setText("Iniciando...")
+        self.pct_label.setText("0%")
+        self.pct_label.setStyleSheet(f"color: {TEXT};")
+        self.status_lbl.setText("Iniciando descarga…")
+        self.status_lbl.setStyleSheet(f"color: {MUTED};")
         self.log_text.clear()
-        
-        # Thread de descarga
-        self.download_thread = DownloadWorker(url, fmt, self.save_dir, self.ffmpeg_path)
+
+        self.download_thread = DownloadWorker(url, fmt, self.save_dir)
         self.download_thread.signals.progress.connect(self._on_progress)
         self.download_thread.signals.status.connect(self._on_status)
-        self.download_thread.signals.log_line.connect(self._on_log_line)
+        self.download_thread.signals.log_line.connect(self._on_log)
         self.download_thread.signals.finished.connect(self._on_finished)
         self.download_thread.start()
-    
+
     def _cancel(self):
-        """Cancela descarga"""
         if self.download_thread:
             self.download_thread.stop()
-            self.download_thread.wait()
         self.is_downloading = False
-        self.download_btn.setText("⬇ Descargar")
-        self.download_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {ACCENT_COLOR};
-                color: white;
-                border: none;
-                border-radius: 6px;
-            }}
-            QPushButton:hover {{ background-color: #cc0000; }}
-        """)
-        self.status_label.setText("Cancelada")
+        self.dl_btn.setText("⬇  Descargar")
+        self._style_dl_btn(active=True)
         self.progress_bar.setValue(0)
-    
-    def _on_progress(self, value):
-        """Actualiza barra de progreso"""
+        self.pct_label.setText("—")
+        self.status_lbl.setText("Descarga cancelada.")
+        self.status_lbl.setStyleSheet(f"color: {MUTED};")
+
+    # ── Slots ─────────────────────────────────────────────────────────────────
+
+    def _on_progress(self, value: float):
         self.progress_bar.setValue(int(value))
-        self.percent_label.setText(f"{int(value)}%")
-    
-    def _on_status(self, text):
-        """Actualiza estado"""
-        self.status_label.setText(text)
-    
-    def _on_log_line(self, line):
-        """Agrega línea al log"""
+        self.pct_label.setText(f"{int(value)}%")
+
+    def _on_status(self, text: str):
+        self.status_lbl.setText(text)
+
+    def _on_log(self, line: str):
         self.log_text.append(line)
-    
-    def _on_finished(self, success):
-        """Finaliza descarga"""
+
+    def _on_finished(self, success: bool):
         self.is_downloading = False
-        self.download_btn.setText("⬇ Descargar")
-        self.download_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {ACCENT_COLOR};
-                color: white;
-                border: none;
-                border-radius: 6px;
-            }}
-            QPushButton:hover {{ background-color: #cc0000; }}
-        """)
-        
+        self.dl_btn.setText("⬇  Descargar")
+        self._style_dl_btn(active=True)
         if success:
             self.progress_bar.setValue(100)
-            self.percent_label.setText("100%")
-            self.status_label.setText("✓ Descarga completada")
-            self.status_label.setStyleSheet(f"color: {SUCCESS_COLOR};")
+            self.pct_label.setText("100%")
+            self.pct_label.setStyleSheet(f"color: {SUCCESS};")
+            self.status_lbl.setText("✓ Descarga completada")
+            self.status_lbl.setStyleSheet(f"color: {SUCCESS};")
         else:
             self.progress_bar.setValue(0)
-            self.status_label.setText("✗ Error en descarga")
-            self.status_label.setStyleSheet(f"color: {ERROR_COLOR};")
+            self.pct_label.setText("—")
+            self.status_lbl.setText("✗ Error durante la descarga. Revisa los detalles.")
+            self.status_lbl.setStyleSheet(f"color: {ERROR};")
 
+
+# ── Entry point ───────────────────────────────────────────────────────────────
 
 def main():
     app = QApplication(sys.argv)
-    window = YouTubeDownloaderMac()
+    app.setApplicationName("YouTube Downloader")
+    window = YouTubeDownloader()
     window.show()
     sys.exit(app.exec_())
 
